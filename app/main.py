@@ -1,6 +1,9 @@
 import os
 import base64
+import ipaddress
 import logging
+import socket
+from urllib.parse import urlparse
 from datetime import datetime
 from collections import deque
 from typing import Optional, List, Dict, Any
@@ -17,7 +20,10 @@ logger = logging.getLogger("zotdeck")
 app = FastAPI(
     title="ZotDeck",
     description="Lightweight Web Dashboard & Credential Manager for Zot OCI Registry",
-    version="1.2.1"
+    version="1.2.1",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 
 # Static & Templates setup
@@ -84,12 +90,27 @@ def get_zot_client() -> ZotClient:
     return ZotClient(base_url=reg.endpoint, public_url=reg.public_domain)
 
 def get_effective_token(token: str) -> str:
-    """Uses registry-specific credentials if configured, otherwise falls back to session token."""
-    reg = connected_registries.get(active_registry_id, default_registry)
-    if reg.username and reg.password:
-        raw_cred = f"{reg.username}:{reg.password}"
-        return base64.b64encode(raw_cred.encode()).decode()
+    """Use the authenticated caller's own session credentials instead of sharing stored credentials."""
     return token
+
+
+def _validate_registry_endpoint(raw_url: str) -> str:
+    url = (raw_url or "").strip().rstrip("/")
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Remote registry endpoint must use https:// with a valid hostname")
+    host = parsed.hostname.lower()
+    if host in {"localhost", "zot-registry", "loki", "internal-dashboard", "litellm-proxy"} or host.endswith(".local") or host.endswith(".internal"):
+        raise HTTPException(status_code=400, detail="Remote registry host is not permitted")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise HTTPException(status_code=400, detail="Could not resolve remote registry hostname")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            raise HTTPException(status_code=400, detail="Private or internal IP addresses are not permitted")
+    return url
 
 # Schemas
 class LoginRequest(BaseModel):
@@ -145,7 +166,7 @@ async def index_page(request: Request):
 # --- Auth APIs ---
 
 @app.post("/api/auth/login")
-async def login(req: LoginRequest, response: Response):
+async def login(req: LoginRequest, request: Request, response: Response):
     client = get_zot_client()
     raw_cred = f"{req.username}:{req.password}"
     encoded = base64.b64encode(raw_cred.encode()).decode()
@@ -155,10 +176,14 @@ async def login(req: LoginRequest, response: Response):
         audit.log("AUTH", f"Failed sign-in attempt for user '{req.username}'", user=req.username, status="failed")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
 
+    proto = (request.headers.get("x-forwarded-proto") or "").lower()
+    host = (request.headers.get("host") or "").split(":")[0].lower()
+    is_https = proto == "https" or request.url.scheme == "https" or host.endswith(".mokshlabs.ai")
     response.set_cookie(
         key="zotdeck_auth",
         value=encoded,
         httponly=True,
+        secure=is_https,
         samesite="lax",
         max_age=60 * 60 * 24 * 7
     )
@@ -182,7 +207,7 @@ async def get_current_user(token: str = Depends(get_auth_token)):
 # --- Registry Multi-Connection APIs ---
 
 @app.get("/api/registries")
-async def list_registries():
+async def list_registries(token: str = Depends(get_auth_token)):
     """Lists all configured registries with passwords masked."""
     safe_list = []
     for reg in connected_registries.values():
@@ -197,8 +222,9 @@ async def list_registries():
 
 @app.post("/api/registries")
 async def add_remote_registry(req: AddRegistryRequest, token: str = Depends(get_auth_token)):
-    """Connects and verifies a new remote Zot registry endpoint."""
-    test_client = ZotClient(base_url=req.endpoint.rstrip("/"), public_url=req.public_domain.rstrip("/"))
+    """Connects and verifies a new remote Zot registry endpoint (HTTPS + public targets only)."""
+    safe_endpoint = _validate_registry_endpoint(req.endpoint)
+    test_client = ZotClient(base_url=safe_endpoint, public_url=req.public_domain.rstrip("/"))
     effective_token = token
     if req.username and req.password:
         raw_cred = f"{req.username}:{req.password}"
@@ -216,14 +242,14 @@ async def add_remote_registry(req: AddRegistryRequest, token: str = Depends(get_
     profile = RegistryProfile(
         id=reg_id,
         name=req.name,
-        endpoint=req.endpoint.rstrip("/"),
+        endpoint=safe_endpoint,
         public_domain=req.public_domain.rstrip("/"),
-        username=req.username,
-        password=req.password,
+        username=None,
+        password=None,
         is_default=False
     )
     connected_registries[reg_id] = profile
-    audit.log("REGISTRY_CONNECT", f"Connected remote registry '{req.name}' ({req.endpoint})")
+    audit.log("REGISTRY_CONNECT", f"Connected remote registry '{req.name}' ({safe_endpoint})")
     
     safe_profile = profile.dict()
     safe_profile["has_custom_auth"] = bool(profile.username and profile.password)
